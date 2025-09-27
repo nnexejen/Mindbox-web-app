@@ -1,0 +1,5 @@
+apiVersion: v2
+name: mindbox-web-app
+description: Helm Chart for deploying Mindbox web application in a multi-zone Kubernetes cluster
+version: 0.1.0
+appVersion: "2.5"
