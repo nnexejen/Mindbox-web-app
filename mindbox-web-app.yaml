@@ -1,0 +1,135 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mindbox-web-app
+  namespace: mindbox-web-test # заменить на реальный ns
+  labels:
+    app: mindbox-web-app
+spec:
+  replicas: 4 # так как по условию на период пиковой нагрузки нужно 4 пода
+  selector:
+    matchLabels:
+      app: mindbox-web-app
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1  # max 5 подов одновременно при обновлении - можно разместить на 5 нодах
+      maxUnavailable: 1 # 1 под недоступен при обновлении
+  template:
+    metadata:
+      labels:
+        app: mindbox-web-app
+    spec:
+      topologySpreadConstraints: # распределение по зонам
+        - maxSkew: 1  # max разница в количестве подов между зонами
+          topologyKey: topology.kubernetes.io/zone 
+          whenUnsatisfiable: DoNotSchedule # не запускать поды в перегруженной зоне, если не вышло распределить
+          labelSelector:
+            matchLabels:
+              app: mindbox-web-app
+      affinity:
+        podAntiAffinity: # распределение по нодам (ноды должны быть с соответствующими метками)
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app: mindbox-web-app
+              topologyKey: kubernetes.io/hostname 
+      terminationGracePeriodSeconds: 30        
+      containers:
+        - name: mindbox-web-app
+          image: mindbox-registry/mindbox-web-app:v2.5 # заменить на реальный образ
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: "200m" # по условию постоянно используется 0.1 CPU, берём с небольшим запасом для начальной инициализации и понимания, когда начинать масштабирование
+              memory: "128Mi" # стабильное потребление памяти по условию
+            limits:
+              cpu: "500m" # лимит для инициализации, когда требуется больше CPU
+              memory: "128Mi" # лимит памяти совпадает с реквестом для предсказуемости, т.к. скачки потребления памяти не зафиксированы
+          readinessProbe:
+            httpGet:
+              path: /ready # указать реальные эндпойты и порты в проверках
+              port: 8080
+            initialDelaySeconds: 12 # 12 секунд на инициализацию приложения, чтобы запустилось с гарантией
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health # указать реальные эндпойты и порты в проверках
+              port: 8080
+            initialDelaySeconds: 15 # Чуть больше времени для первой проверки
+            periodSeconds: 10
+            failureThreshold: 3   
+          ports:
+          - containerPort: 8080 #для примера, заменить на реальные данные при необходимости
+            name: http
+            protocol: TCP  
+
+---
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler # масштабирование для колебаний нагрузки во время суточного цикла; предполагается, что метрики в наличии
+metadata:
+  name: mindbox-web-app-hpa
+  namespace: mindbox-web-test # заменить на реальный ns
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: mindbox-web-app
+  minReplicas: 2 # min кол-во подов (на ночь)
+  maxReplicas: 6 # max для пиковых нагрузок с запасом
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70 # загрузка CPU для масштабирования
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 600  # понижение нагрузки в основном ночью, там не требуется частое масштабирование
+      policies:
+      - type: Percent
+        value: 50  # max уменьшение на 50% за раз
+        periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 30  # при росте нагрузки реагируем быстрее
+      policies:
+      - type: Percent
+        value: 100  # до х2 подов за раз
+        periodSeconds: 30      
+
+---
+
+apiVersion: policy/v1beta1 # поскольку неизвестно, на какой версии кубера будет запуск, укажем более старую для совместимости
+kind: PodDisruptionBudget # дополнительное обеспечение отказоустойчивости во время масштабирования
+metadata:
+  name: mindbox-web-app-pdb
+  namespace: mindbox-web-test # заменить на реальный ns
+spec:
+  minAvailable: 1  # гарантирует доступность как минимум 1 пода
+  selector:
+    matchLabels:
+      app: mindbox-web-app
+
+---
+
+apiVersion: v1
+kind: Service # стандартные значения для примера; создание ингресса не рассматриваю в рамках данной задачи
+metadata:
+  name: mindbox-web-app-service
+  namespace: mindbox-web-test # заменить на реальный ns
+  labels:
+    app: mindbox-web-app
+spec:
+  selector:
+    app: mindbox-web-app
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP
+    name: http
+  type: ClusterIP 
